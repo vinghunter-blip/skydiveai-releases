@@ -1,0 +1,47 @@
+name: Verify and distribute Skydive AI desktop installers
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/installer-distribution.yml']
+permissions: {}
+jobs:
+  publish:
+    if: github.repository == 'vinghunter-blip/skydiveai-releases'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download and verify the three original packages
+        run: |
+          set -euo pipefail
+          cat > SHA256SUMS.txt <<'EOF'
+          6ed42cc706ec969021767ea5b2c40229a85c19f666c94b2f2d76f4286f9275b6  SkydiveAI-1.0.4-windows-x64.exe
+          e5e2892dd2c4e8a78a3637793a61c96be7213aa4db5e93ac1cb38c2cb629c2c6  SkydiveAI-1.0.4-linux-x64.tar.gz
+          35d02d81207a924d48b589a4d7b7eb45352d4c76375b984f804fdec7e13d70d2  skydiveai_1.0.4_amd64.deb
+          EOF
+          while read -r hash file; do
+            curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o "$file" "https://skydiveai.app/downloads/$file"
+          done < SHA256SUMS.txt
+          sha256sum --strict -c SHA256SUMS.txt
+      - name: Publish the verified installers and their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create v1.0.4-r2 --repo "$GITHUB_REPOSITORY" --target 2b9a9c0ea87f60ecc586e0c927a55111230ae806 \
+            --title "Skydive AI 1.0.4 for Windows and Linux (r2)" \
+            --notes "Select the .exe for Windows x64, the .deb for Debian or Ubuntu x64, or the portable .tar.gz for Linux x64. Verify your download against SHA256SUMS.txt. For macOS visit https://skydiveai.app/." \
+            SkydiveAI-1.0.4-windows-x64.exe SkydiveAI-1.0.4-linux-x64.tar.gz skydiveai_1.0.4_amd64.deb SHA256SUMS.txt
+      - name: Check anonymous downloads from the public release
+        run: |
+          set -euo pipefail
+          mkdir public
+          cd public
+          root="https://github.com/$GITHUB_REPOSITORY/releases/download/v1.0.4-r2"
+          for file in SkydiveAI-1.0.4-windows-x64.exe SkydiveAI-1.0.4-linux-x64.tar.gz skydiveai_1.0.4_amd64.deb SHA256SUMS.txt; do
+            curl -fsSL --retry 4 --retry-all-errors --proto '=https' --proto-redir '=https' -o "$file" "$root/$file"
+          done
+          cmp SHA256SUMS.txt ../SHA256SUMS.txt
+          sha256sum --strict -c ../SHA256SUMS.txt
+          wc -c *
