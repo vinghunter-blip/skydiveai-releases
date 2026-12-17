@@ -10,60 +10,96 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
-      - name: Check public pages and retired links without credentials
+      - name: Verify private repository, retired sources and current public packages
+        shell: python
         run: |
-          python3 - <<'PY'
-          from urllib.request import urlopen, Request
+          import concurrent.futures, hashlib, os, re, xml.etree.ElementTree as ET
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
           from urllib.error import HTTPError
-          import concurrent.futures, re, xml.etree.ElementTree as ET
-          base='https://skydiveai.app'
-          def get(url):
-              return urlopen(Request(url,headers={'User-Agent':'skydive-preflight'}),timeout=20)
-          assert get(base+'/healthz').status == get(base+'/app/').status == 200
-          urls=[node.text for node in ET.fromstring(get(base+'/sitemap.xml').read()).iter('{http://www.sitemaps.org/schemas/sitemap/0.9}loc')]
-          def check(url):
-              assert url.startswith(base+'/')
-              with get(url) as res:
-                  html=res.read().decode()
-                  assert res.status==200 and not re.search(r'-source[.]zip|data-download="source"|github[.]com/vinghunter-blip/skydiveai(?:["/]|$)',html,re.I),url
-                  if '/privacy/' not in url:
-                      assert 'SkydiveAI-1.0.4-mac-universal.zip' in html and 'SkydiveAI-1.0.4-windows-x64.exe' in html,url
-          assert len(set(urls)) >= 40
-          with concurrent.futures.ThreadPoolExecutor(4) as pool:
-              list(pool.map(check,urls))
-          print('Public pages checked:',len(urls))
-          for ver in ['0.1.0','1.0.0','1.0.1','1.0.2','1.0.3','1.0.4']:
-              url=base+'/downloads/SkydiveAI-'+ver+'-source.zip'
+
+          site = 'https://skydiveai.app'
+          downloads = site + '/downloads/'
+          repo = 'https://github.com/' + os.environ['GITHUB_REPOSITORY']
+          assert repo == 'https://github.com/vinghunter-blip/skydiveai-releases'
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          def request(url, method='GET', follow=False):
+              req = Request(url, method=method, headers={'User-Agent':'skydive-preflight'})
+              opener = build_opener() if follow else build_opener(NoRedirect())
               try:
-                  get(url)
-                  raise AssertionError(ver)
-              except HTTPError as err:
-                  print('Retired',ver,err.code)
-                  assert err.code==410 and not err.headers.get('Content-Disposition')
-          PY
-      - name: Download all four packages and check the manifest and hashes
-        run: |
-          set -euo pipefail
-          site=https://skydiveai.app/downloads
-          cat > expected.txt <<'EOF'
-          6ed42cc706ec969021767ea5b2c40229a85c19f666c94b2f2d76f4286f9275b6  SkydiveAI-1.0.4-windows-x64.exe
-          e5e2892dd2c4e8a78a3637793a61c96be7213aa4db5e93ac1cb38c2cb629c2c6  SkydiveAI-1.0.4-linux-x64.tar.gz
-          35d02d81207a924d48b589a4d7b7eb45352d4c76375b984f804fdec7e13d70d2  skydiveai_1.0.4_amd64.deb
-          78c0d991e173e5c3ca6adafb025e9725cf054777dde8d17b3ced38af8a83d0b7  SkydiveAI-1.0.4-mac-universal.zip
-          EOF
-          curl -fsS --retry 3 -A skydive-preflight -o manifest.txt "$site/SHA256SUMS.txt"
-          diff -u <(sort expected.txt) <(sort manifest.txt)
-          while read -r hash file; do
-            if [[ "$file" != *-mac-universal.zip ]]; then
-              target=$(curl -fsSI -A skydive-preflight -o /dev/null -w '%{redirect_url}' "$site/$file")
-              test "$target" = "https://github.com/$GITHUB_REPOSITORY/releases/download/v1.0.4-r2/$file"
-            fi
-            curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -A skydive-preflight -o "$file" "$site/$file"
-          done < expected.txt
-          sha256sum --strict -c expected.txt
-      - name: Report anonymous repository access
-        run: |
-          root="https://github.com/${GITHUB_REPOSITORY%-releases}"
-          for path in '' /archive/refs/heads/main.zip /releases; do
-            curl -sSI --retry 2 -w "Anonymous $path HTTP %{http_code}\n" -o /dev/null "$root$path"
-          done
+                  return opener.open(req, timeout=45)
+              except HTTPError as exc:
+                  return exc
+
+          def read(url, follow=False):
+              with request(url, follow=follow) as res:
+                  assert res.status == 200, (url, res.status)
+                  return res.read()
+
+          def destination(url):
+              with request(url, 'HEAD') as res:
+                  assert res.status == 302, (url, res.status)
+                  return res.headers['Location']
+
+          for suffix in ('', '/archive/refs/heads/main.zip', '/releases'):
+              with request(repo.removesuffix('-releases') + suffix, 'HEAD') as res:
+                  print('Anonymous', suffix or '/', res.status)
+                  assert res.status == 404, (suffix, res.status)
+
+          def hashes(data):
+              lines = data.decode().strip().splitlines()
+              assert len(lines) == 4
+              result = {}
+              for line in lines:
+                  match = re.fullmatch(r'([0-9a-f]{64})  ([A-Za-z0-9._-]+)', line)
+                  assert match
+                  result[match[2]] = match[1]
+              assert len(result) == 4
+              return result
+
+          manifest = hashes(read(downloads + 'SHA256SUMS.txt'))
+          mac = next(name for name in manifest if name.endswith('-mac-universal.zip'))
+          v = re.fullmatch(r'SkydiveAI-([0-9]+\.[0-9]+\.[0-9]+)-mac-universal\.zip', mac)[1]
+          win = 'SkydiveAI-' + v + '-windows-x64.exe'
+          files = [mac, win, 'SkydiveAI-' + v + '-linux-x64.tar.gz', 'skydiveai_' + v + '_amd64.deb']
+          assert set(manifest) == set(files)
+          release = destination(downloads + win).removesuffix('/' + win)
+          assert re.fullmatch(re.escape(repo + '/releases/download/v' + v) + r'(?:-r[0-9]+)?', release)
+          assert manifest == hashes(read(release + '/SHA256SUMS.txt', follow=True))
+          print('Manifest verified', v)
+
+          for ver in sorted({'0.1.0','1.0.0','1.0.1','1.0.2','1.0.3','1.0.4','1.0.5',v}):
+              for method in ('GET','HEAD'):
+                  with request(downloads + 'SkydiveAI-' + ver + '-source.zip', method) as res:
+                      print('Retired', ver, method, res.status)
+                      assert res.status == 410 and not res.headers.get('Content-Disposition')
+
+          assert read(site+'/healthz') and read(site+'/app/')
+          urls = {node.text for node in ET.fromstring(read(site+'/sitemap.xml')).iter('{http://www.sitemaps.org/schemas/sitemap/0.9}loc')}
+          assert len(urls) >= 40
+
+          def check_page(url):
+              assert url.startswith(site+'/')
+              html = read(url).decode()
+              assert not re.search(r'-source[.]zip|data-download="source"|github[.]com/vinghunter-blip/skydiveai(?:["/]|$)',html,re.I),url
+              if '/privacy/' not in url:
+                  assert mac in html and win in html,url
+
+          with concurrent.futures.ThreadPoolExecutor(4) as pool:
+              list(pool.map(check_page, sorted(urls)))
+          print('Public pages checked:',len(urls))
+
+          for name in files:
+              url = downloads + name
+              if name != mac:
+                  assert destination(url) == release + '/' + name
+              if v != '1.0.4':
+                  assert destination(downloads + name.replace(v,'1.0.4')) == url
+              with request(url, follow=(name != mac)) as res:
+                  assert res.status == 200, (name, res.status)
+                  digest = hashlib.file_digest(res,'sha256').hexdigest()
+                  assert digest == manifest[name], name
+                  print(name, 'OK', digest)
